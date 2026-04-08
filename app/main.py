@@ -2,38 +2,59 @@ import os
 import io
 import cv2
 import json
+import time
 import numpy as np
 from PIL import Image
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import JSONResponse
-from typing import List
-
-from app.config import Config
-from app.models.schemas import (
-    CornerDetectionResponse, CornerPoint, DetectionMethod,
-    ApplyCropResponse, OCRResponse, HealthResponse,
-    UnifiedOCRRequest, UnifiedOCRResponse, OCRAttempt,
-    DetectionStage, OCRStage, ExtractionStage, PipelineMetadata
-)
+from typing import List, Tuple, Optional
+from .config import Config
+from app.models.schemas import DetectionMethod, HealthResponse, PreprocessResponse, YOLOPreprocessResponse
 from app.services.document_detector import DocumentDetector
 from app.services.image_preprocessor import ImagePreprocessor
 from app.services.ocr_client import OCRClient
 from app.services.data_extractor import DataExtractor
-from app.services.ocr_service import UnifiedOCRService
-from app.utils.helpers import generate_unique_filename, ensure_dir_exists
+from app.services.yolo_invoice_detector import YOLOInvoiceDetector
+from app.services.yolo_preprocessor import YOLOInvoicePreprocessor
+from app.utils.helpers import get_safe_original_filename, ensure_dir_exists
 
 import logging
 
-# -------------------------------
-# Initialize logging
-# -------------------------------
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+app = FastAPI(title="E-Invoice Engine", version="1.0.0")
 
-def _corners_to_bbox(corners: List[tuple]) -> dict:
+# CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # development only
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+UPLOAD_DIR = os.path.join(os.path.dirname(__file__), Config.UPLOAD_FOLDER)
+ensure_dir_exists(UPLOAD_DIR)
+
+# Initialize services
+detector = DocumentDetector(yolo_model_path=Config.YOLO_MODEL)
+preprocessor = ImagePreprocessor()
+ocr_client = OCRClient(
+    ocr_space_key=Config.OCR_SPACE_API_KEY,
+    nextocr_endpoint=Config.NEXTOCR_ENDPOINT,
+    nextocr_username=Config.NEXTOCR_USERNAME,
+    nextocr_secret_key=Config.NEXTOCR_SECRET_KEY,
+)
+data_extractor = DataExtractor()
+
+# YOLO-specific services
+yolo_detector = YOLOInvoiceDetector(model_path=Config.YOLO_MODEL)
+yolo_preprocessor = YOLOInvoicePreprocessor()
+
+
+def _corners_to_bbox(corners: List[Tuple[float, float]]) -> dict:
     xs = [float(c[0]) for c in corners]
     ys = [float(c[1]) for c in corners]
     return {
@@ -45,8 +66,6 @@ def _corners_to_bbox(corners: List[tuple]) -> dict:
 
 
 def _to_detection_method(method: str) -> DetectionMethod:
-    if method == "manual":
-        return DetectionMethod.FALLBACK
     if method == "yolo":
         return DetectionMethod.YOLO
     if method == "unet":
@@ -55,57 +74,6 @@ def _to_detection_method(method: str) -> DetectionMethod:
         return DetectionMethod.OPENCV
     return DetectionMethod.FALLBACK
 
-# -------------------------------
-# Initialize FastAPI app
-# -------------------------------
-app = FastAPI(title="Invoice OCR Extractor", version="1.0.0")
-
-# CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # development only
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# -------------------------------
-# Upload directory
-# -------------------------------
-UPLOAD_DIR = os.path.join(os.path.dirname(__file__), Config.UPLOAD_FOLDER)
-ensure_dir_exists(UPLOAD_DIR)
-
-# -------------------------------
-# Initialize services
-# -------------------------------
-detector = DocumentDetector(yolo_model_path=Config.YOLO_MODEL)
-preprocessor = ImagePreprocessor()
-ocr_client = OCRClient(
-    ocr_space_key=Config.OCR_SPACE_API_KEY,
-    nextocr_endpoint=Config.NEXTOCR_ENDPOINT,
-    nextocr_username=Config.NEXTOCR_USERNAME,
-    nextocr_secret_key=Config.NEXTOCR_SECRET_KEY
-)
-extractor = DataExtractor()
-
-# Unified OCR Service (new enhanced pipeline)
-unified_ocr = UnifiedOCRService(
-    ocr_space_key=Config.OCR_SPACE_API_KEY,
-    nextocr_endpoint=Config.NEXTOCR_ENDPOINT,
-    nextocr_username=Config.NEXTOCR_USERNAME,
-    nextocr_secret_key=Config.NEXTOCR_SECRET_KEY,
-    use_segmenter=True,
-    cache_enabled=True
-)
-
-# -------------------------------
-# Mount static files
-# -------------------------------
-app.mount("/api/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
-
-web_folder = os.path.join(os.path.dirname(os.path.dirname(__file__)), "web")
-if os.path.exists(web_folder):
-    app.mount("/", StaticFiles(directory=web_folder, html=True), name="web")
 
 # -------------------------------
 # Health check endpoint
@@ -114,321 +82,275 @@ if os.path.exists(web_folder):
 async def health_check():
     """Health check endpoint"""
     yolo_available = detector.yolo_model is not None
-    ocr_configured = bool(Config.OCR_SPACE_API_KEY or (Config.NEXTOCR_USERNAME and Config.NEXTOCR_SECRET_KEY))
+    yolo_invoice_available = yolo_detector.yolo_model is not None
+    ocr_configured = bool(
+        Config.OCR_SPACE_API_KEY
+        or (Config.NEXTOCR_USERNAME and Config.NEXTOCR_SECRET_KEY)
+    )
 
     return HealthResponse(
-        status="healthy",
-        yolo_available=yolo_available,
+        status="healthy", 
+        yolo_available=yolo_available or yolo_invoice_available, 
         ocr_configured=ocr_configured
     )
 
-# -------------------------------
-# Detect document corners
-# -------------------------------
-@app.post("/api/detect-corners", response_model=CornerDetectionResponse)
-async def detect_corners(file: UploadFile = File(...)):
+
+# NextOCR + hybrid document detection endpoint Unet
+@app.post("/api/preprocess")
+async def preprocess_invoice(file: UploadFile = File(...)):
+    """
+    Single endpoint for invoice preprocessing pipeline with NextOCR:
+    1. Detect invoice using YOLOv10 (primary) with fallback to U2-Net/OpenCV
+    2. Crop invoice tightly around document boundaries
+    3. Apply adaptive preprocessing optimized for NextOCR
+    4. Run NextOCR on the processed image
+    5. Extract structured invoice data from OCR text
+    6. Return structured invoice data and processing metadata
+
+    Input: Raw invoice image (JPEG/PNG)
+    Output: Structured invoice data from NextOCR with bounding box for ML consumption
+    """
     try:
+        # Read and convert image
         contents = await file.read()
         image = Image.open(io.BytesIO(contents))
         image_array = np.array(image.convert("RGB"))
+
+        logger.info(f"Processing image: {image_array.shape}")
 
         corners, method = detector.detect(image_array)
         if corners is None:
             h, w = image_array.shape[:2]
             corners = [(0, 0), (w, 0), (w, h), (0, h)]
             method = "fallback"
+            logger.warning("No document detected, using full image")
+        cropped_image = detector.crop_and_transform(image_array, corners)
 
-        filename = generate_unique_filename(file.filename or "image.jpg")
-        filepath = os.path.join(UPLOAD_DIR, filename)
-        image.save(filepath)
-
-        corner_points = [CornerPoint(x=c[0], y=c[1]) for c in corners]
-        preview_url = f"/api/uploads/{filename}"
-
-        return CornerDetectionResponse(
-            success=True,
-            corners=corner_points,
-            method=_to_detection_method(method),
-            bounding_box=_corners_to_bbox(corners),
-            image_width=image_array.shape[1],
-            image_height=image_array.shape[0],
-            preview_url=preview_url,
-            message=f"Detected using {method}"
+        processed_image, _ = preprocessor.preprocess_adaptive(
+            cropped_image.copy(),
+            for_nextocr=True,
+            lang="en",
+            auto_crop=False,  
+            use_segmenter=False,  
         )
 
-    except Exception as e:
-        logger.error(f"Corner detection failed: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Detection failed: {str(e)}")
-
-# -------------------------------
-# Apply crop
-# -------------------------------
-@app.post("/api/apply-crop", response_model=ApplyCropResponse)
-async def apply_crop(file: UploadFile = File(...), corners: str = ""):
-    try:
-        corner_data = json.loads(corners)
-        corner_points = [(c["x"], c["y"]) for c in corner_data]
-
-        contents = await file.read()
-        image = Image.open(io.BytesIO(contents))
-        image_array = np.array(image.convert("RGB"))
-
-        warped = detector.crop_and_transform(image_array, corner_points)
-
-        filename = generate_unique_filename("cropped.jpg")
+        # Get original client filename safely
+        filename = get_safe_original_filename(file.filename)
         filepath = os.path.join(UPLOAD_DIR, filename)
 
-        # Convert RGB -> BGR for cv2.imwrite
-        if len(warped.shape) == 3:
-            warped_bgr = cv2.cvtColor(warped, cv2.COLOR_RGB2BGR)
-            cv2.imwrite(filepath, warped_bgr)
+        # Convert RGB to BGR for OpenCV saving
+        if len(processed_image.shape) == 3:
+            cv2.imwrite(filepath, cv2.cvtColor(processed_image, cv2.COLOR_RGB2BGR))
         else:
-            cv2.imwrite(filepath, warped)
+            cv2.imwrite(filepath, processed_image)
 
-        return ApplyCropResponse(
-            success=True,
-            cropped_image_url=f"/api/uploads/{filename}",
-            width=warped.shape[1],
-            height=warped.shape[0]
-        )
+        # Run NextOCR on the processed image
+        ocr_result = ocr_client.extract(processed_image, method="nextocr", lang="en")
 
-    except Exception as e:
-        logger.error(f"Crop failed: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Crop failed: {str(e)}")
-
-# -------------------------------
-# Full OCR pipeline
-# -------------------------------
-@app.post("/api/process", response_model=OCRResponse)
-async def process_invoice(file: UploadFile = File(...), corners: str = ""):
-    try:
-        contents = await file.read()
-        image = Image.open(io.BytesIO(contents))
-        image_array = np.array(image.convert("RGB"))
-
-        work_image = image_array
-        used_corners = None
-        detection_method = "fallback"
-        if corners:
-            try:
-                corner_data = json.loads(corners)
-                corner_points = [(c["x"], c["y"]) for c in corner_data]
-                work_image = detector.crop_and_transform(image_array, corner_points)
-                used_corners = corner_points
-                detection_method = "manual"
-            except Exception as crop_error:
-                logger.warning(f"Invalid corners, using original image: {crop_error}")
-        else:
-            auto_corners, auto_method = detector.detect(image_array)
-            if auto_corners:
-                work_image = detector.crop_and_transform(image_array, auto_corners)
-                used_corners = auto_corners
-                detection_method = auto_method
-                logger.info(f"Auto-crop applied via {auto_method}")
-            else:
-                logger.warning("Auto-crop unavailable, using full image")
-
-        # Multi-pass preprocessing + OCR (preprocess_adaptive returns (image, meta))
-        nextocr_enhanced, _ = preprocessor.preprocess_adaptive(work_image.copy(), for_nextocr=True, lang="km")
-        nextocr_light, _ = preprocessor.preprocess_adaptive(work_image.copy(), for_nextocr=True, lang="en")
-        auto_enhanced, _ = preprocessor.preprocess_adaptive(work_image.copy(), for_nextocr=False, lang="km")
-
-        candidates = [
-            ("nextocr_enhanced", nextocr_enhanced, "nextocr"),
-            ("nextocr_light", nextocr_light, "nextocr"),
-            ("nextocr_original", work_image.copy(), "nextocr"),
-            ("auto_enhanced", auto_enhanced, "auto"),
-            ("auto_original", work_image.copy(), "auto"),
-        ]
-
-        raw_text = ""
-        best_processed = candidates[0][1]
-        best_score = -1
-        best_label = ""
-        ocr_error_logs = []
-
-        def score_text(text: str) -> int:
-            return len([ch for ch in text if ch.isalnum()])
-
-        for label, candidate_image, method in candidates:
-            logger.info(f"OCR attempt: {label}")
-            result = ocr_client.extract(candidate_image, method=method)
-
-            if result.get("error"):
-                ocr_error_logs.append(f"{label}: {result['error']}")
-                logger.warning(f"OCR failed: {label} -> {result['error']}")
-
-            text = (result.get("text") or "").strip()
-            if text:
-                current_score = score_text(text)
-                if current_score > best_score:
-                    best_score = current_score
-                    raw_text = text
-                    best_processed = candidate_image
-                    best_label = label
-
-        if not raw_text:
-            logger.error("All OCR attempts returned empty text")
+        if ocr_result.get("error"):
+            logger.error(f"NextOCR failed: {ocr_result['error']}")
             raise HTTPException(
                 status_code=502,
                 detail={
-                    "message": "OCR failed for all attempts",
-                    "errors": ocr_error_logs
-                }
+                    "message": "NextOCR processing failed",
+                    "error": ocr_result["error"],
+                },
             )
 
-        invoice_data = extractor.extract(raw_text)
+        extracted_text = ocr_result.get("text", "").strip()
+        if not extracted_text:
+            logger.warning("NextOCR returned empty text")
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "message": "NextOCR returned empty text",
+                    "error": "No text extracted from image",
+                },
+            )
 
-        filename = generate_unique_filename("processed.jpg")
-        filepath = os.path.join(UPLOAD_DIR, filename)
-        if len(best_processed.shape) == 3:
-            cv2.imwrite(filepath, cv2.cvtColor(best_processed, cv2.COLOR_RGB2BGR))
-        else:
-            cv2.imwrite(filepath, best_processed)
+        logger.info(f"NextOCR successful. Extracted {len(extracted_text)} characters")
 
-        return OCRResponse(
+        # Extract structured data from OCR text
+        invoice_data = data_extractor.extract(extracted_text)
+        bbox = _corners_to_bbox(corners)
+        processing_info = {
+            "detection_method": method,
+            "bounding_box": bbox,
+            "confidence": ocr_result.get("confidence", 0.0),
+            "provider": ocr_result.get("provider", "nextocr"),
+            "latency": ocr_result.get("latency", 0.0),
+            "cropped_image_url": f"/api/uploads/{filename}",
+            "image_width": processed_image.shape[1],
+            "image_height": processed_image.shape[0],
+        }
+
+        return PreprocessResponse(
             success=True,
-            data=invoice_data,
-            cropped_image_url=f"/api/uploads/{filename}",
-            detection_method=_to_detection_method(detection_method),
-            detected_corners=[CornerPoint(x=c[0], y=c[1]) for c in used_corners] if used_corners else None,
-            bounding_box=_corners_to_bbox(used_corners) if used_corners else None,
-            best_ocr_attempt=best_label or None,
-            ocr_errors=ocr_error_logs or None,
-            message="Processing completed successfully"
+            invoice_data=invoice_data,
+            processing_info=processing_info,
+            message=f"Invoice preprocessed and processed with NextOCR using {method} detection",
         )
 
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Processing failed: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Processing failed: {str(e)}")
+        logger.error(f"Preprocessing failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Preprocessing failed: {str(e)}")
 
 
-# -------------------------------
-# Unified OCR Pipeline (Enhanced)
-# -------------------------------
-@app.post("/api/ocr-unified", response_model=UnifiedOCRResponse)
-async def process_invoice_unified(
-    file: UploadFile = File(...),
-    lang: str = "en",
-    auto_crop: bool = True,
-    multi_pass: bool = True,
-    return_structured: bool = False
-):
+# NextOCR + YOLO-specific invoice preprocessing endpoint
+@app.post("/api/preprocess-yolo", response_model=YOLOPreprocessResponse)
+async def preprocess_invoice_yolo(file: UploadFile = File(...)):
     """
-    Enhanced unified OCR pipeline with:
-    - AI-powered document detection (U²-Net)
-    - Multi-pass preprocessing strategies
-    - Smart OCR provider selection
-    - Structured data extraction
+    YOLO-optimized invoice preprocessing endpoint with NextOCR:
+    1. Detect entire invoice using YOLO with full coverage (no partial cropping)
+    2. Apply preprocessing optimized for invoice documents (similar to U-Net pipeline)
+    3. Run NextOCR on the processed image
+    4. Extract structured invoice data from OCR text
+    5. Return structured data with YOLO detection metadata
+
+    This endpoint is optimized for speed and accuracy, focusing on complete invoice capture.
+    Input: Raw invoice image (JPEG/PNG)
+    Output: Structured invoice data from NextOCR with YOLO detection metadata
     """
+    start_time = time.time()
+    
     try:
+        # Read and convert image
         contents = await file.read()
         image = Image.open(io.BytesIO(contents))
         image_array = np.array(image.convert("RGB"))
 
-        # Run unified OCR pipeline
-        result = unified_ocr.process(
+        logger.info(f"YOLO processing image: {image_array.shape}")
+
+        # Detect entire invoice using YOLO (ensures full coverage)
+        corners, detection_status, detection_metadata = yolo_detector.detect_invoice(
             image_array,
-            lang=lang,
-            auto_crop=auto_crop,
-            multi_pass=multi_pass,
-            return_structured=return_structured
+            ensure_full_invoice=True
         )
 
-        if not result["success"]:
-            failed_attempts = [OCRAttempt(**attempt) for attempt in result.get("all_attempts", [])]
+        logger.info(f"YOLO detection status: {detection_status}, confidence: {detection_metadata.get('confidence', 0):.2f}")
 
-            failed_detection = None
-            if result.get("detection"):
-                failed_detection = DetectionStage(**result["detection"])
+        # Crop invoice with perspective transform
+        cropped_image = yolo_detector.crop_and_transform(image_array, corners)
 
-            failed_metadata = None
-            if result.get("metadata"):
-                stage_data = result.get("metadata", {}).get("pipeline_stages", {})
-                failed_metadata = PipelineMetadata(
-                    detection=failed_detection,
-                    ocr=OCRStage(**stage_data["ocr"]) if stage_data.get("ocr") else None,
-                    extraction=ExtractionStage(**stage_data["extraction"]) if stage_data.get("extraction") else None,
-                    total_latency=stage_data.get("total_latency", 0.0),
-                    stages=result.get("metadata", {})
-                )
-
-            return UnifiedOCRResponse(
-                success=False,
-                all_attempts=failed_attempts,
-                detection=failed_detection,
-                error=result.get("error", "Unknown error"),
-                message="OCR processing failed",
-                metadata=failed_metadata
-            )
+        # Apply YOLO-optimized preprocessing (multi-strategy for best OCR)
+        processed_image, preprocess_metadata = yolo_preprocessor.preprocess_invoice(
+            cropped_image,
+            target_width=1600,
+            enhance_quality=True,
+            lang="en"
+        )
 
         # Save processed image
-        filename = generate_unique_filename("unified_ocr.jpg")
+        filename = get_safe_original_filename(file.filename)
         filepath = os.path.join(UPLOAD_DIR, filename)
-        
-        # Get the best processed image from OCR result
-        # For now, we'll save the original - in production, save the best attempt
-        if len(image_array.shape) == 3:
-            cv2.imwrite(filepath, cv2.cvtColor(image_array, cv2.COLOR_RGB2BGR))
+
+        # Convert RGB to BGR for OpenCV saving
+        if len(processed_image.shape) == 3:
+            cv2.imwrite(filepath, cv2.cvtColor(processed_image, cv2.COLOR_RGB2BGR))
         else:
-            cv2.imwrite(filepath, image_array)
+            cv2.imwrite(filepath, processed_image)
 
-        # Convert result to response schema
-        ocr_result = None
-        if result.get("ocr_result"):
-            ocr_result = OCRAttempt(**result["ocr_result"])
+        # Save visualization for debugging
+        vis_filename = f"yolo_vis_{filename}"
+        vis_filepath = os.path.join(UPLOAD_DIR, vis_filename)
+        vis_image = yolo_detector.visualize_detection(image_array, corners, detection_metadata)
+        cv2.imwrite(vis_filepath, cv2.cvtColor(vis_image, cv2.COLOR_RGB2BGR))
 
-        all_attempts = [OCRAttempt(**attempt) for attempt in result.get("all_attempts", [])]
+        # Run NextOCR on the processed image
+        ocr_result = ocr_client.extract(processed_image, method="nextocr", lang="en")
 
-        detection_stage = None
-        if result.get("detection"):
-            detection_stage = DetectionStage(**result["detection"])
+        if ocr_result.get("error"):
+            logger.error(f"NextOCR failed: {ocr_result['error']}")
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "message": "NextOCR processing failed",
+                    "error": ocr_result["error"],
+                },
+            )
 
-        metadata = PipelineMetadata(
-            detection=detection_stage,
-            ocr=OCRStage(**result.get("metadata", {}).get("pipeline_stages", {}).get("ocr", {})) if result.get("metadata", {}).get("pipeline_stages", {}).get("ocr") else None,
-            extraction=ExtractionStage(**result.get("metadata", {}).get("pipeline_stages", {}).get("extraction", {})) if result.get("metadata", {}).get("pipeline_stages", {}).get("extraction") else None,
-            total_latency=result.get("metadata", {}).get("pipeline_stages", {}).get("total_latency", 0.0),
-            stages=result.get("metadata", {})
-        )
+        extracted_text = ocr_result.get("text", "").strip()
+        if not extracted_text:
+            logger.warning("NextOCR returned empty text")
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "message": "NextOCR returned empty text",
+                    "error": "No text extracted from image",
+                },
+            )
 
-        return UnifiedOCRResponse(
+        logger.info(f"NextOCR successful. Extracted {len(extracted_text)} characters")
+
+        # Extract structured data from OCR text
+        invoice_data = data_extractor.extract(extracted_text)
+        processing_time_ms = (time.time() - start_time) * 1000
+        bbox = _corners_to_bbox(corners)
+
+        detection_info = {
+            "detection_method": str(detection_status),
+            "confidence": float(detection_metadata.get("confidence", 0.0)),
+            "bounding_box": bbox,
+            "num_boxes_detected": int(detection_metadata.get("num_boxes_detected", 0)),
+            "merged_boxes": bool(detection_metadata.get("merged_boxes", False)),
+            "image_width": int(processed_image.shape[1]),
+            "image_height": int(processed_image.shape[0]),
+            "quality_metrics": {k: float(v) if isinstance(v, (np.floating, np.integer)) else v for k, v in preprocess_metadata.get("quality_metrics", {}).items()},
+        }
+
+        # small helper to convert numpy types to native Python types for JSON serialization
+        def clean_numpy(obj):
+            """Recursively convert numpy types to native Python types"""
+            if isinstance(obj, dict):
+                return {k: clean_numpy(v) for k, v in obj.items()}
+            elif isinstance(obj, list):
+                return [clean_numpy(v) for v in obj]
+            elif isinstance(obj, np.bool_):
+                return bool(obj)
+            elif isinstance(obj, np.integer):
+                return int(obj)
+            elif isinstance(obj, np.floating):
+                return float(obj)
+            elif isinstance(obj, np.ndarray):
+                return obj.tolist()
+            return obj
+
+        return YOLOPreprocessResponse(
             success=True,
-            data=result.get("data"),
-            ocr_result=ocr_result,
-            all_attempts=all_attempts,
-            detection=detection_stage,
+            invoice_data=invoice_data,
+            detection_info=detection_info,
+            ocr_confidence=float(ocr_result.get("confidence", 0.0)),
+            processing_time_ms=float(processing_time_ms),
             processed_image_url=f"/api/uploads/{filename}",
-            metadata=metadata,
-            message="Unified OCR processing completed successfully"
+            visualization_url=f"/api/uploads/{vis_filename}",
+            message=f"Invoice preprocessed with YOLO ({detection_status}) + NextOCR in {processing_time_ms:.0f}ms",
+            metadata=clean_numpy({
+                "preprocessing": {k: v for k, v in preprocess_metadata.items() if k != "steps_applied"},
+                "detection": {k: v for k, v in detection_metadata.items() if k not in ["mask"]},
+            })
         )
 
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Unified OCR processing failed: {e}", exc_info=True)
-        return UnifiedOCRResponse(
-            success=False,
-            error=str(e),
-            message="Unified OCR processing failed"
+        processing_time_ms = (time.time() - start_time) * 1000
+        logger.error(f"YOLO preprocessing failed: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"YOLO preprocessing failed: {str(e)}"
         )
 
 
-# -------------------------------
-# Cache Management
-# -------------------------------
-@app.post("/api/ocr/clear-cache")
-async def clear_ocr_cache():
-    """Clear the OCR result cache"""
-    unified_ocr.clear_cache()
-    return {"success": True, "message": "OCR cache cleared"}
+# Static file serving for file images
+app.mount("/api/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
+web_folder = os.path.join(os.path.dirname(os.path.dirname(__file__)), "web")
+if os.path.exists(web_folder):
+    app.mount("/", StaticFiles(directory=web_folder, html=True), name="web")
 
-# -------------------------------
-# Run app
-# -------------------------------
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host=Config.HOST, port=Config.PORT)
